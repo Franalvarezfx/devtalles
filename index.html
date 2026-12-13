@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Asteroids — 800x600</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #050508; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center;
+         font-family: 'Courier New', Courier, monospace; color: #e0e0e0; }
+  #game { display: block; background: #000; border: 3px solid #222; box-shadow: 0 0 30px rgba(0,255,255,0.06); }
+  #hud { position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+         text-align: center; letter-spacing: 2px; text-transform: uppercase; font-size: 14px; }
+  #hud b { color: #0ff; }
+  #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+             background: rgba(0,0,0,0.75); display: flex; flex-direction: column;
+             align-items: center; justify-content: center; z-index: 10; text-align: center; }
+  .title { font-size: 48px; letter-spacing: 8px; color: #0ff; text-shadow: 0 0 20px rgba(0,255,255,0.6);
+           margin-bottom: 8px; text-transform: uppercase; }
+  .subtitle { font-size: 16px; color: #aaa; margin-bottom: 24px; letter-spacing: 3px; }
+  .hint { font-size: 15px; color: #ccc; margin: 6px 0; }
+  .key { color: #0ff; font-weight: bold; }
+  canvas { image-rendering: crisp-edges; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="600"></canvas>
+<div id="hud">PUNTAJE <b id="score">0</b> &nbsp;|&nbsp; VIDAS <b id="lives">3</b> &nbsp;|&nbsp; RÉCORD <b id="high">0</b></div>
+<div id="overlay">
+  <div class="title">ASTEROIDS</div>
+  <div class="subtitle">800 × 600 px · sin dependencias</div>
+  <div class="hint">Mover: <span class="key">FLECHAS / WASD</span> &nbsp;·&nbsp; Impulso: <span class="key">ARRIBA / W</span></div>
+  <div class="hint">Disparar: <span class="key">ESPACIO</span></div>
+  <div class="hint" id="startMsg">PRESIONA <span class="key">ENTER</span> PARA JUGAR</div>
+  <div class="hint" id="gameoverMsg" style="display:none; color:#f66;">GAME OVER</div>
+</div>
+<script>
+(function () {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = 800, H = 600;
+
+  const elScore = document.getElementById('score');
+  const elLives = document.getElementById('lives');
+  const elHigh = document.getElementById('high');
+  const elStart = document.getElementById('startMsg');
+  const elGameOver = document.getElementById('gameoverMsg');
+  const elOverlay = document.getElementById('overlay');
+
+  const KEYS = {};
+  window.addEventListener('keydown', e => { KEYS[e.code] = true; });
+  window.addEventListener('keyup', e => { KEYS[e.code] = false; });
+
+  const STATE_MENU = 0, STATE_PLAY = 1, STATE_OVER = 2;
+  let state = STATE_MENU;
+
+  let score = 0, high = 0, lives = 3;
+  let frame = 0;
+  let bullets = [], asteroids = [], particles = [];
+  let ship = null;
+  let spawnTimer = 0;
+let powerUps = [];
+let powerUpTimer = 0;
+
+  const FRICTION = 0.985;
+  const ROT_SPEED = 0.07;
+  const ACCEL = 0.18;
+  const BULLET_SPEED = 9;
+  const BULLET_LIFE = 60;
+  const SHOOT_COOLDOWN = 18;
+
+  const POWER_UP_TYPES = {
+    TRIPLE:  { color: '#ffd700', shape: 'diamond',  duration: 1800 },
+    SHIELD:  { color: '#00ff00', shape: 'ring',     duration: 1800 },
+    SPLIT:   { color: '#ff00ff', shape: 'square',   duration: 1800 },
+  };
+
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function dist(x1, y1, x2, y2) { return Math.hypot(x2 - x1, y2 - y1); }
+
+  function wrapPoint(p, r) {
+    if (p.x < -r) p.x = W + r;
+    if (p.x > W + r) p.x = -r;
+    if (p.y < -r) p.y = H + r;
+    if (p.y > H + r) p.y = -r;
+  }
+
+  // ---------- Ship ----------
+  function Ship() { this.reset(); }
+  Ship.prototype.reset = function () {
+    this.x = W / 2; this.y = H / 2;
+    this.vx = 0; this.vy = 0;
+    this.angle = -Math.PI / 2;
+    this.radius = 14;
+    this.cooldown = 0;
+    this.invuln = 120; // frames de invulnerabilidad al reaparecer
+    this.thrust = false;
+    this.powerUp = 0; // frames restantes de poder activo
+    this.powerUpType = null; // tipo de poder activo
+  };
+  Ship.prototype.update = function () {
+    if (this.cooldown > 0) this.cooldown--;
+    if (this.invuln > 0) this.invuln--;
+    if (this.powerUp > 0) this.powerUp--;
+    if (this.powerUp === 0) this.powerUpType = null;
+
+    this.thrust = false;
+    if (KEYS['ArrowLeft'] || KEYS['KeyA']) this.angle -= ROT_SPEED;
+    if (KEYS['ArrowRight'] || KEYS['KeyD']) this.angle += ROT_SPEED;
+    if (KEYS['ArrowUp'] || KEYS['KeyW']) {
+      this.thrust = true;
+      this.vx += Math.cos(this.angle) * ACCEL;
+      this.vy += Math.sin(this.angle) * ACCEL;
+    }
+    if ((KEYS['Space'] || KEYS['Enter']) && this.cooldown === 0) this.shoot();
+
+    this.vx *= FRICTION;
+    this.vy *= FRICTION;
+    this.x += this.vx;
+    this.y += this.vy;
+    wrapPoint(this, this.radius);
+
+    // disparo con espacio también desde el menú se ignora aquí (solo PLAY)
+  };
+  Ship.prototype.shoot = function () {
+    this.cooldown = SHOOT_COOLDOWN;
+    const nx = Math.cos(this.angle), ny = Math.sin(this.angle);
+    const bx = this.x + nx * 18, by = this.y + ny * 18;
+    bullets.push(new Bullet(bx, by, this.angle, this.vx, this.vy));
+    if (this.powerUpType === 'TRIPLE') {
+      const offset = 0.35;
+      bullets.push(new Bullet(bx, by, this.angle - offset, this.vx, this.vy));
+      bullets.push(new Bullet(bx, by, this.angle + offset, this.vx, this.vy));
+    }
+  };
+  Ship.prototype.draw = function () {
+    if (this.invuln > 0 && Math.floor(frame / 6) % 2 === 0) return; // parpadeo
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    ctx.strokeStyle = '#0f0';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(18, 0);
+    ctx.lineTo(-10, 9);
+    ctx.lineTo(-7, 0);
+    ctx.lineTo(-10, -9);
+    ctx.closePath();
+    ctx.stroke();
+    if (this.thrust) {
+      ctx.strokeStyle = '#ff0';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-13, 7);
+      ctx.lineTo(-22, 0);
+      ctx.lineTo(-13, -7);
+      ctx.stroke();
+    }
+    if (this.powerUp > 0) {
+      const cfg = POWER_UP_TYPES[this.powerUpType];
+      ctx.strokeStyle = cfg ? cfg.color : '#ffd700';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 20, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  };
+
+  // ---------- Bullet ----------
+  function Bullet(x, y, angle, vx, vy) {
+    this.x = x; this.y = y;
+    this.vx = vx + Math.cos(angle) * BULLET_SPEED;
+    this.vy = vy + Math.sin(angle) * BULLET_SPEED;
+    this.life = BULLET_LIFE;
+    this.radius = 2;
+  }
+  Bullet.prototype.update = function () {
+    this.x += this.vx; this.y += this.vy;
+    this.life--;
+    wrapPoint(this, this.radius);
+  };
+  Bullet.prototype.draw = function () {
+    ctx.fillStyle = '#0ff';
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+    ctx.fill();
+  };
+
+  // ---------- Asteroid ----------
+  function Asteroid(x, y, radius, level) {
+    this.x = x; this.y = y;
+    this.radius = radius;
+    this.level = level; // 3 grande, 2 mediana, 1 pequeña
+    this.color = level === 3 ? '#0ff' : level === 2 ? '#f0f' : '#ff0';
+    const ang = rand(0, Math.PI * 2);
+    const sp = rand(0.6, 2.2) * (4 - level) / 2;
+    this.vx = Math.cos(ang) * sp;
+    this.vy = Math.sin(ang) * sp;
+    this.angle = 0;
+    this.spin = rand(-0.04, 0.04);
+    this.verts = [];
+    const n = 8 + Math.floor(rand(0, 6));
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      this.verts.push(rand(0.7, 1.1));
+    }
+  }
+  Asteroid.prototype.update = function () {
+    this.x += this.vx; this.y += this.vy;
+    this.angle += this.spin;
+    wrapPoint(this, this.radius);
+  };
+  Asteroid.prototype.draw = function () {
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    ctx.strokeStyle = this.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    const n = this.verts.length;
+    for (let i = 0; i <= n; i++) {
+      const v = this.verts[i % n];
+      const a = (i / n) * Math.PI * 2;
+      ctx.lineTo(Math.cos(a) * this.radius * v, Math.sin(a) * this.radius * v);
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+  Asteroid.prototype.split = function () {
+    if (this.level > 1) {
+      for (let i = 0; i < 2; i++) {
+        asteroids.push(new Asteroid(this.x, this.y, this.radius / 1.6, this.level - 1));
+      }
+    }
+    const pts = this.level === 3 ? 20 : (this.level === 2 ? 50 : 100);
+    addScore(pts);
+    explode(this.x, this.y, 12, '#fff');
+  };
+
+  // ---------- Power-up ----------
+  function PowerUp(x, y, type) {
+    this.x = x; this.y = y;
+    this.radius = 10;
+    this.type = type || 'TRIPLE';
+    const cfg = POWER_UP_TYPES[this.type];
+    this.color = cfg.color;
+    this.shape = cfg.shape;
+    this.duration = cfg.duration;
+    const ang = rand(0, Math.PI * 2);
+    const sp = rand(0.5, 1.2);
+    this.vx = Math.cos(ang) * sp;
+    this.vy = Math.sin(ang) * sp;
+    this.angle = 0;
+    this.spin = rand(-0.06, 0.06);
+    this.life = this.duration;
+  }
+  PowerUp.prototype.update = function () {
+    this.x += this.vx; this.y += this.vy;
+    this.angle += this.spin;
+    this.life--;
+    wrapPoint(this, this.radius);
+  };
+  PowerUp.prototype.draw = function () {
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    ctx.strokeStyle = this.color;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    const r = this.radius;
+    if (this.shape === 'diamond') {
+      ctx.moveTo(0, -r);
+      ctx.lineTo(r, 0);
+      ctx.lineTo(0, r);
+      ctx.lineTo(-r, 0);
+      ctx.closePath();
+    } else if (this.shape === 'ring') {
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, r * 0.5, 0, Math.PI * 2);
+    } else if (this.shape === 'square') {
+      ctx.moveTo(-r, -r);
+      ctx.lineTo(r, -r);
+      ctx.lineTo(r, r);
+      ctx.lineTo(-r, r);
+      ctx.closePath();
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  // ---------- Particles ----------
+  function Particle(x, y, color) {
+    this.x = x; this.y = y;
+    const a = rand(0, Math.PI * 2), s = rand(1, 5);
+    this.vx = Math.cos(a) * s; this.vy = Math.sin(a) * s;
+    this.life = rand(20, 50); this.maxLife = this.life;
+    this.color = color;
+    this.size = rand(2, 4);
+  }
+  Particle.prototype.update = function () {
+    this.x += this.vx; this.y += this.vy;
+    this.vx *= 0.94; this.vy *= 0.94;
+    this.life--;
+    wrapPoint(this, this.size);
+  };
+  Particle.prototype.draw = function () {
+    const a = clamp(this.life / this.maxLife, 0, 1);
+    ctx.fillStyle = this.color;
+    ctx.globalAlpha = a;
+    ctx.fillRect(this.x - this.size / 2, this.y - this.size / 2, this.size, this.size);
+    ctx.globalAlpha = 1;
+  };
+
+  function explode(x, y, count, color) {
+    for (let i = 0; i < count; i++) particles.push(new Particle(x, y, color));
+  }
+
+  function addScore(p) {
+    score += p;
+    if (score > high) high = score;
+    elScore.textContent = score;
+    elHigh.textContent = high;
+  }
+
+  function spawnAsteroidSafe() {
+    let x, y, tries = 0;
+    do {
+      const side = Math.floor(rand(0, 4));
+      if (side === 0) { x = -30; y = rand(0, H); }
+      else if (side === 1) { x = W + 30; y = rand(0, H); }
+      else if (side === 2) { x = rand(0, W); y = -30; }
+      else { x = rand(0, W); y = H + 30; }
+      tries++;
+    } while (ship && dist(x, y, ship.x, ship.y) < 140 && tries < 30);
+    asteroids.push(new Asteroid(x, y, 40, 3));
+  }
+
+  function resetGame() {
+    score = 0; lives = 3; frame = 0;
+    elScore.textContent = '0'; elLives.textContent = '3';
+    bullets = []; asteroids = []; particles = [];
+    ship = new Ship();
+    spawnTimer = 0;
+    powerUps = [];
+    powerUpTimer = 0;
+    state = STATE_PLAY;
+    elOverlay.style.display = 'none';
+  }
+
+  function shipHit() {
+    if (!ship || ship.invuln > 0) return;
+    if (ship.powerUpType === 'SHIELD' && ship.powerUp > 0) {
+      ship.powerUp = 0;
+      ship.powerUpType = null;
+      explode(ship.x, ship.y, 20, '#00ff00');
+      return;
+    }
+    lives--;
+    elLives.textContent = lives;
+    explode(ship.x, ship.y, 20, '#f66');
+    if (lives <= 0) {
+      state = STATE_OVER;
+      ship = null;
+      elGameOver.style.display = 'block';
+    } else {
+      ship.reset();
+    }
+  }
+
+  function collideCircle(a, b) {
+    return dist(a.x, a.y, b.x, b.y) < a.radius + b.radius;
+  }
+
+  function update() {
+    frame++;
+    if (state === STATE_PLAY) {
+      ship.update();
+
+      // disparo
+      if (KEYS['Space'] && ship.cooldown === 0) ship.shoot();
+
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        bullets[i].update();
+        if (bullets[i].life <= 0) bullets.splice(i, 1);
+      }
+
+      spawnTimer--;
+      if (spawnTimer <= 0 && asteroids.length < 4 + Math.floor(score / 2000)) {
+        spawnAsteroidSafe();
+        spawnTimer = rand(60, 140);
+      }
+
+      powerUpTimer--;
+      if (powerUpTimer <= 0 && powerUps.length === 0) {
+        const side = Math.floor(rand(0, 4));
+        let px, py;
+        if (side === 0) { px = -30; py = rand(0, H); }
+        else if (side === 1) { px = W + 30; py = rand(0, H); }
+        else if (side === 2) { px = rand(0, W); y = -30; }
+        else { px = rand(0, W); py = H + 30; }
+        const types = Object.keys(POWER_UP_TYPES);
+        const randType = types[Math.floor(rand(0, types.length))];
+        powerUps.push(new PowerUp(px, py, randType));
+        powerUpTimer = rand(900, 1500);
+      }
+
+      for (let i = asteroids.length - 1; i >= 0; i--) {
+        const a = asteroids[i];
+        a.update();
+        if (ship && collideCircle(ship, a)) shipHit();
+        for (let j = bullets.length - 1; j >= 0; j--) {
+          if (collideCircle(a, bullets[j])) {
+            a.split();
+            if (ship && ship.powerUpType === 'SPLIT') {
+              const ba = bullets[j].angle;
+              const bvx = bullets[j].vx;
+              const bvy = bullets[j].vy;
+              const offset = 0.6;
+              bullets.push(new Bullet(bullets[j].x, bullets[j].y, ba - offset, bvx, bvy));
+              bullets.push(new Bullet(bullets[j].x, bullets[j].y, ba + offset, bvx, bvy));
+            }
+            bullets.splice(j, 1);
+            if (i < asteroids.length) asteroids.splice(i, 1);
+            break;
+          }
+        }
+      }
+
+      for (let i = powerUps.length - 1; i >= 0; i--) {
+        const pu = powerUps[i];
+        pu.update();
+        if (pu.life <= 0) {
+          powerUps.splice(i, 1);
+          continue;
+        }
+        if (ship && collideCircle(ship, pu)) {
+          ship.powerUp = pu.duration;
+          ship.powerUpType = pu.type;
+          explode(pu.x, pu.y, 15, pu.color);
+          powerUps.splice(i, 1);
+        }
+      }
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        particles[i].update();
+        if (particles[i].life <= 0) particles.splice(i, 1);
+      }
+    }
+    // ENTER desde menú/game-over
+    if ((state === STATE_MENU || state === STATE_OVER) && KEYS['Enter']) {
+      // evitar disparo inmediato tras reset
+      setTimeout(() => { KEYS['Enter'] = false; }, 0);
+      resetGame();
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+
+    // campo de estrellas estático sencillo
+    ctx.fillStyle = '#444';
+    for (let i = 0; i < 60; i++) {
+      const x = ((i * 97) % W), y = ((i * 131) % H);
+      ctx.fillRect(x, y, 1.2, 1.2);
+    }
+
+    for (const p of particles) p.draw();
+    for (const b of bullets) b.draw();
+    for (const a of asteroids) a.draw();
+    for (const pu of powerUps) pu.draw();
+    if (ship) ship.draw();
+
+    if (ship && ship.powerUp > 0) {
+      const s = Math.floor(ship.powerUp / 60);
+      const cfg = POWER_UP_TYPES[ship.powerUpType];
+      const name = cfg ? (ship.powerUpType === 'TRIPLE' ? 'FUEGO X3' : ship.powerUpType === 'SHIELD' ? 'ESCUDO' : 'DIVISION') : 'FUEGO X3';
+      ctx.fillStyle = cfg ? cfg.color : '#ffd700';
+      ctx.font = 'bold 20px Courier New';
+      ctx.textAlign = 'center';
+      ctx.fillText(name + ': ' + s + 's', W / 2, 46);
+      ctx.textAlign = 'start';
+    }
+
+    if (state === STATE_MENU) {
+      elOverlay.style.display = 'flex';
+      elStart.style.display = 'block';
+      elGameOver.style.display = 'none';
+    } else if (state === STATE_OVER) {
+      elOverlay.style.display = 'flex';
+      elStart.style.display = 'none';
+      elGameOver.style.display = 'block';
+    }
+  }
+
+  function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  loop();
+})();
+</script>
+</body>
+</html>
